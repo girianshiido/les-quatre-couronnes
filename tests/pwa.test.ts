@@ -20,11 +20,15 @@ async function client(
   installed = false,
   waiting = false,
   allowSave: boolean | Promise<boolean> = true,
+  version = "next",
+  autoActivate = true,
 ) {
   const calls: string[] = [];
   const window = Object.assign(new EventTarget(), {
     matchMedia: () => Object.assign(new EventTarget(), { matches: installed }),
     location: { reload: () => calls.push("reload") },
+    setTimeout,
+    clearTimeout,
   });
   const buttons = Array.from({ length: 2 }, () => ({
     innerHTML: "",
@@ -36,19 +40,35 @@ async function client(
   }));
   const document = Object.assign(new EventTarget(), {
     querySelectorAll: () => buttons,
+    querySelector: () => ({ content: "current" }),
     baseURI: "https://example.org/game/",
     visibilityState: "visible",
   });
-  const worker = {
-    postMessage: (data: { type: string }) => calls.push(data.type),
-  };
+  const worker = Object.assign(new EventTarget(), {
+    state: "installed",
+    postMessage: (data: { type: string }, ports?: any[]) => {
+      calls.push(data.type);
+      if (data.type === "GET_VERSION") ports?.[0].postMessage({ version });
+      if (data.type === "APPLY_UPDATE" && autoActivate)
+        queueMicrotask(() => activate());
+    },
+  });
   const registration = Object.assign(new EventTarget(), {
     waiting: waiting ? worker : null,
+    active: null as typeof worker | null,
     installing: null,
     update: async () => {
       calls.push("check");
     },
   });
+  function activate(controllerEvent = true) {
+    worker.state = "activated";
+    registration.active = worker;
+    registration.waiting = null;
+    worker.dispatchEvent(new Event("statechange"));
+    if (controllerEvent)
+      serviceWorker.dispatchEvent(new Event("controllerchange"));
+  }
   const serviceWorker = Object.assign(new EventTarget(), {
     controller: {},
     register: async () => registration,
@@ -73,6 +93,14 @@ async function client(
     URL,
     Event,
     Promise,
+    MessageChannel: class {
+      port1 = { onmessage: undefined as any, close() {} };
+      port2 = {
+        postMessage: (data: any) =>
+          queueMicrotask(() => this.port1.onmessage?.({ data })),
+        close() {},
+      };
+    },
   });
   (module.exports as { setupPwa: Function }).setupPwa({
     notify: (m: string) => calls.push(m),
@@ -82,9 +110,16 @@ async function client(
     },
     showInstallHelp: () => calls.push("help"),
   });
-  await Promise.resolve();
-  await Promise.resolve();
-  return { calls, window, buttons, serviceWorker, registration };
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  return {
+    calls,
+    window,
+    buttons,
+    serviceWorker,
+    registration,
+    worker,
+    activate,
+  };
 }
 
 test("install icon changes to refresh after installation and uses update checking", async () => {
@@ -96,13 +131,15 @@ test("install icon changes to refresh after installation and uses update checkin
   assert.ok(c.calls.includes("check"));
   assert.ok(!c.calls.includes("reload"));
 });
-test("a waiting update saves before activation and reloads only after controller change", async () => {
-  const c = await client(true, true);
-  await c.buttons[0].onclick!();
+test("a waiting update saves and reloads after activation even without controllerchange", async () => {
+  const c = await client(true, true, true, "next", false);
+  const click = c.buttons[0].onclick!();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.ok(c.calls.indexOf("save") < c.calls.indexOf("APPLY_UPDATE"));
   assert.ok(!c.calls.includes("reload"));
-  c.serviceWorker.dispatchEvent(new Event("controllerchange"));
-  assert.ok(c.calls.includes("reload"));
+  c.activate(false);
+  await click;
+  assert.equal(c.calls.filter((x) => x === "reload").length, 1);
 });
 test("an update cannot erase the current game if saving fails", async () => {
   const c = await client(true, true, false);
@@ -164,7 +201,7 @@ test("offline install caches the complete build and activates only on explicit u
   );
   assert.ok(w.calls.some((p) => p.endsWith("icons/crown-512.png")));
   assert.ok(!w.calls.includes("skip"));
-  w.handlers.message({ data: { type: "APPLY_UPDATE" } });
+  w.handlers.message({ data: { type: "APPLY_UPDATE" }, waitUntil() {} });
   assert.ok(w.calls.includes("skip"));
   w.handlers.activate({ waitUntil: (p: Promise<any>) => (task = p) });
   await task!;
@@ -228,4 +265,50 @@ test("applying a waiting update waits for the user's save decision", async () =>
   choose(true);
   await click;
   assert.ok(c.calls.includes("APPLY_UPDATE"));
+});
+
+test("same-version workers do not advertise or reload a false update", async () => {
+  const c = await client(true, true, true, "current");
+  await c.buttons[0].onclick!();
+  assert.match(c.buttons[0].title, /Vérifier les mises à jour/);
+  assert.ok(!c.calls.includes("save"));
+  assert.ok(!c.calls.includes("reload"));
+  assert.ok(c.calls.includes("Le jeu est à jour."));
+  assert.ok(
+    !c.calls.some((x) => x.startsWith("Une mise à jour est disponible")),
+  );
+});
+
+test("an update activated in another tab still saves and reloads this old page", async () => {
+  const c = await client(true, true);
+  c.activate();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(c.buttons[0].title, /Mise à jour disponible/);
+  await c.buttons[0].onclick!();
+  assert.ok(c.calls.indexOf("save") < c.calls.indexOf("reload"));
+  assert.equal(c.calls.filter((x) => x === "APPLY_UPDATE").length, 0);
+});
+
+test("concurrent update clicks cannot open two save dialogs", async () => {
+  const c = await client(true, true);
+  await Promise.all([c.buttons[0].onclick!(), c.buttons[1].onclick!()]);
+  assert.equal(c.calls.filter((x) => x === "save").length, 1);
+  assert.equal(c.calls.filter((x) => x === "reload").length, 1);
+});
+
+test("the page and worker carry the same complete-build version", () => {
+  const html = readFileSync(
+    new URL("../docs/index.html", import.meta.url),
+    "utf8",
+  );
+  const version = /name="app-version" content="([a-f0-9]{16})"/.exec(html)?.[1];
+  assert.ok(version);
+  assert.ok(workerSource.includes(`const VERSION = '${version}'`));
+  const w = worker();
+  let response: any;
+  w.handlers.message({
+    data: { type: "GET_VERSION" },
+    ports: [{ postMessage: (value: any) => (response = value) }],
+  });
+  assert.equal(response.version, version);
 });

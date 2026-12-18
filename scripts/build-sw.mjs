@@ -17,13 +17,36 @@ const hash = createHash("sha256");
 hash.update(await readFile(new URL("./build-sw.mjs", import.meta.url)));
 for (const p of paths) {
   hash.update(p);
-  hash.update(await readFile(new URL(p, root)));
+  const data = await readFile(new URL(p, root));
+  // Normalize our own marker so running this script twice is deterministic.
+  hash.update(
+    p === "index.html"
+      ? data
+          .toString()
+          .replace(
+            /(<meta name="app-version" content=")[^"]*("\s*\/>)/,
+            "$1development$2",
+          )
+      : data,
+  );
 }
 const version = hash.digest("hex").slice(0, 16);
+const index = new URL("index.html", root);
+const html = await readFile(index, "utf8");
+if (!html.includes('<meta name="app-version" content="'))
+  throw new Error("Missing app-version marker in index.html");
+await writeFile(
+  index,
+  html.replace(
+    /(<meta name="app-version" content=")[^"]*("\s*\/>)/,
+    `$1${version}$2`,
+  ),
+);
 await writeFile(
   new URL("sw.js", root),
   `// Generated from the complete production build. Do not edit by hand.
 const CACHE = 'quatre-couronnes-${version}';
+const VERSION = '${version}';
 const FILES = ${JSON.stringify(paths)};
 const INDEX = new URL('index.html', self.registration.scope).href;
 self.addEventListener('install', event => {
@@ -36,7 +59,8 @@ self.addEventListener('activate', event => {
   })());
 });
 self.addEventListener('message', event => {
-  if(event.data?.type === 'APPLY_UPDATE') self.skipWaiting();
+  if(event.data?.type === 'GET_VERSION') event.ports[0]?.postMessage({version: VERSION});
+  if(event.data?.type === 'APPLY_UPDATE') event.waitUntil(self.skipWaiting());
 });
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);

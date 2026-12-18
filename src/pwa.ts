@@ -27,7 +27,16 @@ export function setupPwa(options: PwaOptions) {
   }
   let prompt: InstallPrompt | undefined;
   let registration: ServiceWorkerRegistration | undefined;
+  const pageVersion = document.querySelector<HTMLMetaElement>(
+    'meta[name="app-version"]',
+  )?.content;
+  type Update = { worker: ServiceWorker; reloadOnly: boolean };
+  let pending: Update | undefined;
   let advertisedUpdate = false;
+  let inspection = 0;
+  let reloading = false;
+  const versions = new WeakMap<ServiceWorker, Promise<string | undefined>>();
+  const promoted = new WeakSet<ServiceWorker>();
   let applying = false;
   let checking = false;
   function remember() {
@@ -40,16 +49,18 @@ export function setupPwa(options: PwaOptions) {
     render();
   }
   function render() {
-    const update = !!registration?.waiting;
-    advertisedUpdate = update;
+    const update = !!pending;
+    if (update) advertisedUpdate = true;
     const refresh = installed || update;
-    const label = checking
-      ? "Recherche…"
-      : update
-        ? "Mise à jour disponible"
-        : refresh
-          ? "Vérifier les mises à jour"
-          : "Installer le jeu";
+    const label = applying
+      ? "Installation…"
+      : checking
+        ? "Recherche…"
+        : update
+          ? "Mise à jour disponible"
+          : refresh
+            ? "Vérifier les mises à jour"
+            : "Installer le jeu";
     for (const button of controls) {
       button.innerHTML = `${refresh ? refreshIcon : installIcon}<span>${label}</span>`;
       button.title = label;
@@ -58,38 +69,171 @@ export function setupPwa(options: PwaOptions) {
       button.disabled = checking || applying;
     }
   }
+  function versionOf(worker: ServiceWorker) {
+    let answer = versions.get(worker);
+    if (!answer) {
+      answer = new Promise<string | undefined>((resolve) => {
+        const channel = new MessageChannel();
+        const finish = (version?: string) => {
+          window.clearTimeout(timer);
+          channel.port1.close();
+          channel.port2.close();
+          resolve(version);
+        };
+        // Older versions do not answer this message. They remain installable.
+        const timer = window.setTimeout(() => finish(), 1200);
+        channel.port1.onmessage = (event) =>
+          finish(
+            typeof event.data?.version === "string"
+              ? event.data.version
+              : undefined,
+          );
+        try {
+          worker.postMessage({ type: "GET_VERSION" }, [channel.port2]);
+        } catch {
+          finish();
+        }
+      });
+      versions.set(worker, answer);
+    }
+    return answer;
+  }
+  async function findUpdate(): Promise<Update | undefined> {
+    const waiting = registration?.waiting;
+    if (waiting?.state === "installed") {
+      const version = await versionOf(waiting);
+      if (waiting.state === "installed" && registration?.waiting === waiting) {
+        if (pageVersion && version === pageVersion) {
+          // Some browsers offer another worker for the same files. Settle its
+          // lifecycle without advertising an update or reloading the same game.
+          if (!promoted.has(waiting)) {
+            promoted.add(waiting);
+            waiting.postMessage({ type: "APPLY_UPDATE" });
+          }
+          return;
+        } else return { worker: waiting, reloadOnly: false };
+      }
+    }
+    if (waiting && promoted.has(waiting) && waiting.state !== "redundant")
+      return;
+    // Another tab can activate the update while this page still runs old code.
+    const active = registration?.active;
+    if (
+      pageVersion &&
+      navigator.serviceWorker.controller &&
+      active?.state === "activated"
+    ) {
+      const version = await versionOf(active);
+      if (version && version !== pageVersion && registration?.active === active)
+        return { worker: active, reloadOnly: true };
+    }
+  }
+  async function inspectUpdate(announce = false) {
+    const ticket = ++inspection;
+    const update = await findUpdate();
+    if (ticket !== inspection) return pending;
+    const hadUpdate = !!pending;
+    pending = update;
+    render();
+    if (announce && update && !hadUpdate)
+      options.notify("Une mise à jour est disponible : utilisez le bouton ↻.");
+    return update;
+  }
+  function reload() {
+    if (reloading) return;
+    reloading = true;
+    window.location.reload();
+  }
+  function activate(worker: ServiceWorker) {
+    return new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        window.clearTimeout(timer);
+        worker.removeEventListener("statechange", changed);
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          changed,
+        );
+        if (error) reject(error);
+        else resolve();
+      };
+      const changed = () => {
+        if (worker.state === "activated") finish();
+        else if (worker.state === "redundant")
+          finish(new Error("Update replaced"));
+      };
+      const timer = window.setTimeout(() => {
+        if (worker.state === "activated") finish();
+        else finish(new Error("Activation timed out"));
+      }, 10000);
+      worker.addEventListener("statechange", changed);
+      navigator.serviceWorker.addEventListener("controllerchange", changed);
+      try {
+        worker.postMessage({ type: "APPLY_UPDATE" });
+        changed();
+      } catch {
+        finish(new Error("Activation failed"));
+      }
+    });
+  }
   async function updateGame() {
+    if (checking || applying) return;
     if (!registration)
       return options.notify(
         "La recherche de mises à jour est indisponible pour le moment.",
       );
-    if (!navigator.onLine)
-      return options.notify(
-        "Vous êtes hors connexion. Le jeu installé reste jouable.",
-      );
     checking = true;
     render();
     try {
-      await registration.update();
-      // update() may resolve before the new worker has finished caching its files.
-      const worker = registration.installing;
-      if (worker)
-        await new Promise<void>((resolve) => {
-          if (["installed", "redundant"].includes(worker.state))
-            return resolve();
-          worker.addEventListener("statechange", () => {
-            if (["installed", "redundant"].includes(worker.state)) resolve();
+      if (navigator.onLine) {
+        try {
+          await registration.update();
+        } catch (error) {
+          // An already cached update can be applied even if the network fails.
+          if (!registration.waiting && !pending) throw error;
+        }
+        const worker = registration.installing;
+        if (worker && worker.state === "installing")
+          await new Promise<void>((resolve, reject) => {
+            const finish = (error?: Error) => {
+              window.clearTimeout(timer);
+              worker.removeEventListener("statechange", changed);
+              if (error) reject(error);
+              else resolve();
+            };
+            const changed = () => {
+              if (worker.state === "redundant")
+                finish(new Error("Install failed"));
+              else if (worker.state !== "installing") finish();
+            };
+            const timer = window.setTimeout(
+              () => finish(new Error("Install timed out")),
+              30000,
+            );
+            worker.addEventListener("statechange", changed);
+            changed();
           });
-        });
-      if (registration.waiting) {
-        if (!(await options.beforeUpdate())) return;
-        applying = true;
-        options.notify("Partie sauvegardée. Installation de la mise à jour…");
-        registration.waiting.postMessage({ type: "APPLY_UPDATE" });
-      } else options.notify("Le jeu est à jour.");
+      }
+      let update = await inspectUpdate();
+      if (!update)
+        return options.notify(
+          navigator.onLine
+            ? "Le jeu est à jour."
+            : "Vous êtes hors connexion. Le jeu installé reste jouable.",
+        );
+      if (!(await options.beforeUpdate())) return;
+      // Saving may take time: the waiting worker may have activated elsewhere.
+      update = await inspectUpdate();
+      if (!update) return options.notify("Le jeu est à jour.");
+      applying = true;
+      checking = false;
+      render();
+      options.notify("Chargement de la mise à jour…");
+      if (!update.reloadOnly) await activate(update.worker);
+      reload();
     } catch {
+      applying = false;
       options.notify(
-        "La mise à jour n’a pas pu être vérifiée. Réessayez avec une connexion.",
+        "La mise à jour n’a pas pu être terminée. Réessayez avec une connexion.",
       );
     } finally {
       checking = false;
@@ -98,7 +242,7 @@ export function setupPwa(options: PwaOptions) {
   }
   for (const button of controls)
     button.onclick = async () => {
-      if (installed || advertisedUpdate || registration?.waiting)
+      if (installed || advertisedUpdate || pending || registration?.waiting)
         return updateGame();
       if (prompt) {
         const request = prompt;
@@ -135,33 +279,31 @@ export function setupPwa(options: PwaOptions) {
   render();
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (applying) window.location.reload();
-    else render();
+    void inspectUpdate();
   });
   navigator.serviceWorker
     .register(new URL("sw.js", document.baseURI), { updateViaCache: "none" })
     .then((reg) => {
       registration = reg;
       if (installed) remember();
-      render();
-      reg.addEventListener("updatefound", () => {
-        const worker = reg.installing;
+      void inspectUpdate();
+      function watch(worker: ServiceWorker | null) {
         worker?.addEventListener("statechange", () => {
-          if (worker.state === "installed") {
-            render();
-            if (navigator.serviceWorker.controller && reg.waiting)
-              options.notify(
-                "Une mise à jour est disponible : utilisez le bouton ↻.",
-              );
-          }
+          if (worker.state !== "installing") void inspectUpdate(true);
         });
-      });
-      window.addEventListener("online", () => {
-        void reg.update().catch(() => {});
-      });
+      }
+      watch(reg.installing);
+      reg.addEventListener("updatefound", () => watch(reg.installing));
+      const check = () => {
+        if (checking || applying) return;
+        void reg
+          .update()
+          .then(() => inspectUpdate())
+          .catch(() => {});
+      };
+      window.addEventListener("online", check);
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible")
-          void reg.update().catch(() => {});
+        if (document.visibilityState === "visible") check();
       });
     })
     .catch(() =>
